@@ -1,6 +1,6 @@
 import { ASSETS, MIDMAR_LOGO_B64 } from "./assets.js";
 
-const APP_VERSION = "2.6.8";
+const APP_VERSION = "2.5.0";
 const json = (data,status=200,headers={}) => new Response(JSON.stringify(data),{status,headers:{"content-type":"application/json; charset=utf-8","cache-control":"no-store",...headers}});
 const text = (value,status=200,headers={}) => new Response(value,{status,headers});
 const now = () => Date.now();
@@ -65,44 +65,6 @@ const checkedStudentIds = async (env,emails) => {
  return found;
 };
 const fail = (message,status=400) => json({error:message},status);
-
-const geminiFailure = (data,status,operation) => {
- const code=String(data?.error?.status||"").slice(0,80);
- const detail=String(data?.error?.message||"").replace(/AIza[0-9A-Za-z_-]{20,}/g,"[hidden]").slice(0,240);
- let reason;
- if(status===400)reason="رفضت Google الطلب. قد تكون الصورة أو صيغة البيانات غير مدعومة.";
- else if(status===401)reason="مفتاح Gemini غير صحيح أو منتهي.";
- else if(status===403)reason="المفتاح لا يملك صلاحية Gemini API أو أن الخدمة غير مفعلة في مشروع Google.";
- else if(status===404)reason="النموذج المطلوب غير متاح لهذا المفتاح أو المشروع.";
- else if(status===429)reason="تم تجاوز حصة Gemini أو عدد الطلبات المسموح بها. انتظر قليلًا أو تحقق من الحصة والفوترة.";
- else if(status>=500)reason="خدمة Google Gemini تواجه عطلًا مؤقتًا.";
- else reason="تعذر إكمال طلب Gemini.";
- console.error("Gemini API error",JSON.stringify({operation,status,code,detail}));
- return fail(reason+(code?" ["+code+"]":"")+(detail?" — "+detail:""),status===429?429:502);
-};
-const callGemini = async (env,payload,operation) => {
- const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),60000);
- try{
-  const parts=payload.contents?.[0]?.parts||[];
-  const input=parts.map(part=>part.text!==undefined?{type:"text",text:part.text}:part.inlineData?{type:"image",data:part.inlineData.data,mime_type:part.inlineData.mimeType}:null).filter(Boolean);
-  const systemText=(payload.systemInstruction?.parts||[]).map(x=>x.text||"").join("\n");
-  const gc=payload.generationConfig||{};
-  const requestBody={model:"gemini-3.8-flash",input,generation_config:{temperature:gc.temperature,max_output_tokens:gc.maxOutputTokens,response_mime_type:gc.responseMimeType}};
-  if(systemText)requestBody.system_instruction=systemText;
-  Object.keys(requestBody.generation_config).forEach(k=>requestBody.generation_config[k]===undefined&&delete requestBody.generation_config[k]);
-  const response=await fetch("https://generativelanguage.googleapis.com/v1beta/interactions",{method:"POST",headers:{"x-goog-api-key":env.GEMINI_API_KEY,"content-type":"application/json","Api-Revision":"2026-05-20"},body:JSON.stringify(requestBody),signal:controller.signal});
-  const raw=await response.text();let data={};try{data=JSON.parse(raw)}catch{}
-  if(!response.ok)return {error:geminiFailure(data,response.status,operation)};
-  const output=(data.steps||[]).filter(x=>x.type==="model_output").flatMap(x=>x.content||[]).filter(x=>x.type==="text").map(x=>x.text||"").join("\n").trim();
-  if(data.status&&data.status!=="completed")return {error:fail("انتهى طلب Gemini بحالة "+String(data.status)+". أعد المحاولة.",502)};
-  return {data:{candidates:[{content:{parts:output?[{text:output}]:[]}}],model:data.model||"gemini-3.8-flash"}};
- }catch(error){
-  const aborted=error?.name==="AbortError";
-  console.error("Gemini network error",operation,aborted?"timeout":String(error?.message||error).slice(0,180));
-  return {error:fail(aborted?"انتهت مهلة الاتصال بخدمة Gemini. حاول مرة أخرى.":"تعذر الوصول إلى Google Gemini من الخادم. تحقق من الاتصال وحاول مجددًا.",502)};
- }finally{clearTimeout(timer)}
-};
-
 const bodyOf = async request => {try{return await request.json()}catch{return {}}};
 const questionsFor = async (env,id) => (await all(env,"SELECT * FROM questions WHERE quiz_id=? ORDER BY pos",id)).map(x=>({...x,options:JSON.parse(x.options||"[]")}));
 const ownedQuiz = async (env,id,tid) => first(env,"SELECT * FROM quizzes WHERE id=? AND teacher_id=?",id,tid);
@@ -178,15 +140,6 @@ export default {
   try{
    if(p==="/health")return json({ok:true,app:"midmar-v2",version:APP_VERSION,database:"connected",time:new Date().toISOString()});
    if(p==="/api/version")return json({version:APP_VERSION});
-   if(p==="/api/account/profile"&&method==="POST"){
-    const u=await authUser(request,env);if(!u)return fail("يلزم تسجيل الدخول",401);
-    const b=await bodyOf(request),name=String(b.name||"").trim(),role=String(b.role||"");
-    if(!name)return fail("اكتب اسم الحساب");if(name.length>80)return fail("الاسم يجب ألا يتجاوز 80 حرفًا");
-    if(!["teacher","student"].includes(role))return fail("اختر نوع الحساب: طالب أو معلم");
-    if(await first(env,"SELECT user_id FROM platform_admins WHERE user_id=?",u.id))return fail("لا يمكن تغيير نوع حساب مدير المنصة",403);
-    await run(env,"UPDATE teachers SET display_name=?,role=? WHERE id=?",name,role,u.id);
-    return json({ok:true,name,role,student_id:role==="student"?"STD-"+String(u.id).padStart(6,"0"):null});
-   }
    if(p==="/api/me"){
     const u=await authUser(request,env);return json(u?{authenticated:true,id:u.id,student_id:u.role==="student"?"STD-"+String(u.id).padStart(6,"0"):null,user:u.username,name:u.display_name||u.email,email:u.email,provider:u.provider,role:u.role||"teacher",email_verified:!!u.email_verified}:{authenticated:false});
    }
@@ -390,7 +343,7 @@ export default {
    }
    if(p==="/api/ai/status"&&method==="GET"){
     const u=await requireTeacher(request,env);if(!u)return fail("هذه الصفحة مخصصة للمعلم",403);
-    return json({configured:!!env.GEMINI_API_KEY,verified:!!u.email_verified,provider:"Google Gemini",model:"gemini-3.8-flash"});
+    return json({configured:!!env.GEMINI_API_KEY,verified:!!u.email_verified,provider:"Google Gemini",model:"gemini-2.5-flash"});
    }
    if(p==="/api/ai/generate"&&method==="POST"){
     const u=await requireTeacher(request,env);if(!u)return fail("هذه العملية مخصصة للمعلم",403);
@@ -399,31 +352,31 @@ export default {
     const b=await bodyOf(request),topic=String(b.topic||"").trim().slice(0,500),grade=String(b.grade||"").trim().slice(0,100),count=Math.max(1,Math.min(20,Number(b.count)||5));
     if(topic.length<3)return fail("اكتب موضوعًا واضحًا لإنشاء الأسئلة.");
     const prompt="أنشئ "+count+" أسئلة تعليمية باللغة العربية حول: "+topic+". المرحلة الدراسية: "+(grade||"مناسبة للموضوع")+". أعد JSON فقط بالشكل {questions:[{type:mc,text:string,options:[string,string,string,string],correct:0,points:1}]}. نوّع بين mc وtf وorder عند ملاءمة ذلك. tf خياراتها [صح، خطأ] والإجابة الصحيحة 0 أو 1. order اكتب عناصرها في ترتيبها الصحيح، واترك correct:null. اجعل الأسئلة دقيقة وغير مكررة، والخيارات متوازنة، ولا تضع شرحًا خارج JSON.";
-    const result=await callGemini(env,{contents:[{role:"user",parts:[{text:prompt}]}],generationConfig:{temperature:0.25,responseMimeType:"application/json",maxOutputTokens:4096}},"generate");
-    if(result.error)return result.error;
     try{
-     const raw=(result.data.candidates?.[0]?.content?.parts||[]).map(x=>x.text||"").join("").trim();
+     const response=await fetch("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",{method:"POST",headers:{"x-goog-api-key":env.GEMINI_API_KEY,"content-type":"application/json"},body:JSON.stringify({contents:[{role:"user",parts:[{text:prompt}]}],generationConfig:{temperature:0.25,responseMimeType:"application/json",maxOutputTokens:4096}})});
+     const data=await response.json();
+     if(!response.ok){console.error("Gemini generation failed",response.status,data?.error?.status);return fail(response.status===401||response.status===403?"مفتاح Gemini غير صالح أو لا يملك صلاحية استخدام Gemini API.":"تعذر الاتصال بخدمة Google Gemini.",502)}
+     const raw=(data.candidates?.[0]?.content?.parts||[]).map(x=>x.text||"").join("").trim();
      if(!raw)return fail("لم تُرجع خدمة Gemini أسئلة. جرّب موضوعًا أكثر تحديدًا.",502);
      const parsed=JSON.parse(raw),items=Array.isArray(parsed.questions)?parsed.questions:[];
      const questions=items.map(q=>{const t=String(q.type||"mc").toLowerCase(),type=["tf","true_false","truefalse"].includes(t)?"tf":["order","ordering","sequence"].includes(t)?"order":"mc",options=type==="tf"?["صح","خطأ"]:Array.isArray(q.options)?q.options.map(x=>String(x||"").trim()).filter(Boolean).slice(0,6):[];let correct=Number.isInteger(q.correct)?q.correct:null;if(type!=="order"&&(correct===null||correct<0||correct>=options.length))correct=null;return {type,text:String(q.text||"").trim(),options,correct,points:Math.max(1,Math.min(100,Number(q.points)||1))}}).filter(q=>q.text&&q.options.length>=2&&(q.type==="order"||q.correct!==null));
      if(!questions.length)return fail("لم ينتج الذكاء الاصطناعي أسئلة صالحة. أعد المحاولة بموضوع آخر.",422);
-     return json({questions,model:"gemini-3.8-flash",provider:"Google Gemini",reviewRequired:true});
-    }catch(e){console.error("Gemini generation parse error",String(e?.message||e).slice(0,180));return fail("وصل رد Gemini لكن تعذر قراءة الأسئلة منه. أعد المحاولة.",502)}
+     return json({questions,model:"gemini-2.5-flash",provider:"Google Gemini",reviewRequired:true});
+    }catch(e){console.error("Gemini generation error",e?.message||e);return fail("تعذر إنشاء الأسئلة. حاول مرة أخرى بعد قليل.",502)}
    }
    if(p==="/api/ai/parse-sheet"&&method==="POST"){
     const u=await requireTeacher(request,env);if(!u)return fail("هذه العملية مخصصة للمعلم",403);
     if(!u.email_verified)return fail("وثّق بريد حساب المعلم باستخدام Google أولًا قبل استخدام الذكاء الاصطناعي.",403);
     if(!env.GEMINI_API_KEY)return fail("مفتاح Google Gemini غير مضاف. أضف Secret باسم GEMINI_API_KEY في إعدادات Worker.",503);
     const b=await bodyOf(request),image=String(b.image||"");
-    const comma=image.indexOf(","),mime=image.startsWith("data:image/png;base64,")?"image/png":image.startsWith("data:image/jpeg;base64,")?"image/jpeg":image.startsWith("data:image/webp;base64,")?"image/webp":"";
-    const imageData=comma>=0?image.slice(comma+1):"";
-    if(!mime||image.length>3000000||!imageData||!/^[A-Za-z0-9+/=]+$/.test(imageData))return fail("الصورة غير صالحة أو حجمها كبير. استخدم PNG أو JPG أو WEBP بحجم مناسب.",400);
+    if(!/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(image)||image.length>3000000)return fail("الصورة غير صالحة أو حجمها كبير. استخدم PNG أو JPG أو WEBP بحجم مناسب.",400);
     try{
-     const prompt='استخرج أسئلة الاختبار الظاهرة في الصورة فقط. أعد JSON فقط بهذا الشكل: {"questions":[{"type":"mc","text":"نص السؤال","options":["الخيار 1","الخيار 2"],"correct":null,"points":1}]}. الأنواع: mc للاختيار المتعدد، tf للصواب والخطأ (options ["صح","خطأ"])، order للترتيب. لا تخترع أي محتوى. إذا لم تكن الإجابة الصحيحة ظاهرة فاجعل correct:null. حافظ على لغة الورقة ونصها. لا تضف أي شرح خارج JSON.';
-     const result=await callGemini(env,{systemInstruction:{parts:[{text:"أنت مساعد متخصص في قراءة أوراق الاختبارات. استخرج المحتوى بدقة وأعد JSON صالحًا فقط."}]},contents:[{role:"user",parts:[{text:prompt},{inlineData:{mimeType:mime,data:imageData}}]}],generationConfig:{temperature:0.1,responseMimeType:"application/json",maxOutputTokens:8192}},"parse-sheet");
-     if(result.error)return result.error;
-     const rawText=(result.data.candidates?.[0]?.content?.parts||[]).map(x=>x.text||"").join("").trim();
-     if(!rawText){const reason=result.data.candidates?.[0]?.finishReason||"EMPTY_RESPONSE";return fail("لم يُرجع Gemini نصًا قابلًا للقراءة ("+reason+"). جرّب صورة أوضح أو أقل حجمًا.",422)}
+     const comma=image.indexOf(","),mime=image.slice(5,image.indexOf(";")),imageData=image.slice(comma+1);
+     const prompt='استخرج أسئلة الاختبار الظاهرة في الصورة فقط. أعد JSON فقط بهذا الشكل: {"questions":[{"type":"mc","text":"نص السؤال","options":["الخيار 1","الخيار 2"],"correct":0,"points":1}]}. الأنواع: mc للاختيار المتعدد، tf للصواب والخطأ (options ["صح","خطأ"])، order للترتيب. لا تخترع أي محتوى. إذا لم تكن الإجابة الصحيحة ظاهرة فاجعل correct:null. حافظ على لغة الورقة ونصها. لا تضف أي شرح خارج JSON.';
+     const response=await fetch("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",{method:"POST",headers:{"x-goog-api-key":env.GEMINI_API_KEY,"content-type":"application/json"},body:JSON.stringify({systemInstruction:{parts:[{text:"أنت مساعد متخصص في قراءة أوراق الاختبارات. استخرج المحتوى بدقة وأعد JSON صالحًا فقط."}]},contents:[{role:"user",parts:[{text:prompt},{inlineData:{mimeType:mime,data:imageData}}]}],generationConfig:{temperature:0.1,responseMimeType:"application/json",maxOutputTokens:8192}})});
+     const data=await response.json();if(!response.ok){console.error("Gemini parse failed",response.status,data?.error?.status);return fail(response.status===400?"رفض Gemini الطلب. تحقق من نوع الصورة أو إعدادات المفتاح.":response.status===401||response.status===403?"مفتاح Gemini غير صالح أو لا يملك صلاحية استخدام Gemini API.":"تعذر الاتصال بخدمة Google Gemini.",502)}
+     const rawText=(data.candidates?.[0]?.content?.parts||[]).map(x=>x.text||"").join("").trim();
+     if(!rawText)return fail("لم يُرجع Gemini نصًا. جرّب صورة أوضح.",422);
      const parsed=JSON.parse(rawText),raw=Array.isArray(parsed.questions)?parsed.questions:[];
      const questions=raw.map(q=>{
       const t=String(q.type||"mc").toLowerCase(),type=["tf","true_false","truefalse"].includes(t)?"tf":["order","ordering","sequence"].includes(t)?"order":"mc";
@@ -432,9 +385,9 @@ export default {
       if(type!=="order"&&(correct===null||correct<0||correct>=options.length))correct=null;
       return {type,text:String(q.text||"").trim(),options,correct,points:Math.max(1,Math.min(100,Number(q.points)||1))};
      }).filter(q=>q.text&&q.options.length>=2);
-     if(!questions.length)return fail("لم يتم العثور على أسئلة واضحة في الصورة. جرّب صورة أوضح.",422);
-     return json({questions,model:"gemini-3.8-flash",provider:"Google Gemini",reviewRequired:true});
-    }catch(e){console.error("Gemini sheet parse error",String(e?.message||e).slice(0,180));return fail("وصل رد Gemini لكن تعذر تحليل الأسئلة. أعد المحاولة بصورة أوضح.",502)}
+     if(!questions.length)return fail("لم يتم العثور على أسئلة واضحة. جرّب صورة أكثر وضوحًا.",422);
+     return json({questions,model:"gemini-2.5-flash",provider:"Google Gemini",reviewRequired:true});
+    }catch(e){console.error("Gemini question extraction error",e?.message||e);return fail("تعذر تحليل الصورة عبر Gemini. تحقق من المفتاح أو جرّب صورة أوضح.",502)}
    }
    if(p==="/api/student/quizzes"&&method==="GET"){
     const u=await requireStudent(request,env);if(!u)return fail("سجّل الدخول بحساب طالب أولًا",401);
@@ -629,4 +582,3 @@ export default {
   }catch(e){console.error("Worker error",e?.stack||e);return fail("حدث خطأ داخلي في مِضمار",500);}
  }
 };
-
